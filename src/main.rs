@@ -11,7 +11,7 @@ use eframe::egui;
 use windows::{
     core::{Interface, Result},
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, WPARAM},
         Media::Audio::{
             eMultimedia, eRender, IAudioSessionControl, IAudioSessionControl2,
             IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
@@ -21,10 +21,12 @@ use windows::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
             COINIT_APARTMENTTHREADED,
         },
-        UI::WindowsAndMessaging::{
-            DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW,
-            GetWindowThreadProcessId, RegisterHotKey, TranslateMessage, MSG,
-            MOD_NOREPEAT, VK_F9, WM_HOTKEY,
+        UI::{
+            Input::KeyboardAndMouse::{RegisterHotKey, MOD_NOREPEAT, VK_F9},
+            WindowsAndMessaging::{
+                DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW,
+                GetWindowThreadProcessId, TranslateMessage, MSG, WM_HOTKEY,
+            },
         },
     },
 };
@@ -47,7 +49,7 @@ struct HotkeyEvent {
 fn foreground_target() -> HotkeyEvent {
     unsafe {
         let hwnd: HWND = GetForegroundWindow();
-        if hwnd.0 == 0 {
+        if hwnd.0.is_null() {
             return HotkeyEvent { pid: 0, title: String::new() };
         }
 
@@ -104,16 +106,18 @@ fn sessions_for_process(pid: u32) -> Result<Vec<(ISimpleAudioVolume, f32)>> {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            let mut session_pid = 0;
-            if control2.GetProcessId(&mut session_pid).is_err() || session_pid != pid {
+            let session_pid = match control2.GetProcessId() {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            if session_pid != pid {
                 continue;
             }
             let volume: ISimpleAudioVolume = match control.cast() {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            let mut current = 0.0_f32;
-            if volume.GetMasterVolume(&mut current).is_ok() {
+            if let Ok(current) = volume.GetMasterVolume() {
                 matches.push((volume, current.clamp(0.0, 1.0)));
             }
         }
