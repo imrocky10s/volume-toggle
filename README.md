@@ -11,3 +11,6 @@ A lightweight Windows utility for changing the focused application's audio volum
 Settings are stored in `%APPDATA%\\AppVolumeToggle\\settings.ini`.
 
 Build with Rust and the Windows MSVC build tools using `cargo build --release`.
+
+
+<!-- CI rebuild after Windows compatibility fixes -->
