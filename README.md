@@ -19,3 +19,6 @@ Build with Rust and the Windows MSVC build tools using `cargo build --release`.
 
 
 <!-- ci-trigger -->
+
+
+<!-- caps-lock-ci -->
