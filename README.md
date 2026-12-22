@@ -16,3 +16,6 @@ Build with Rust and the Windows MSVC build tools using `cargo build --release`.
 <!-- CI rebuild after Windows compatibility fixes -->
 
 <!-- rebuild -->
+
+
+<!-- ci-trigger -->
