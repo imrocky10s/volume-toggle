@@ -9,7 +9,7 @@ use std::{
 
 use eframe::egui;
 use windows::{
-    core::{Interface, Result, PWSTR},
+    core::{Interface, Result},
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         Media::Audio::{
@@ -271,7 +271,7 @@ impl Drop for AppVolumeToggle {
 }
 
 fn main() {
-    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) } {
+    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() } {
         eprintln!("Could not initialize Windows audio services: {error}");
         return;
     }
