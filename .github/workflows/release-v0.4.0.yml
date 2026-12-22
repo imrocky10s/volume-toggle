@@ -41,3 +41,5 @@ jobs:
           fail_on_unmatched_files: true
           make_latest: true
           token: ${{ secrets.GITHUB_TOKEN }}
+
+# Release trigger commit.
