@@ -1,0 +1,43 @@
+name: Publish AppVolumeToggle v0.4.0
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event.head_commit.message == 'Publish AppVolumeToggle v0.4.0'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build Windows executable
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Prepare release asset
+        run: Copy-Item target/x86_64-pc-windows-msvc/release/app-volume-toggle.exe AppVolumeToggle.exe
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v0.4.0
+          target_commitish: ${{ github.sha }}
+          name: AppVolumeToggle v0.4.0
+          body: |
+            Lightweight Windows app-volume control with configurable, passthrough shortcuts and app locking.
+
+            - Lock volume control to a selected app
+            - Restore original volume on normal exit
+            - Updated application and tray icons
+          files: AppVolumeToggle.exe
+          fail_on_unmatched_files: true
+          make_latest: true
+          token: ${{ secrets.GITHUB_TOKEN }}
