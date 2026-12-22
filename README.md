@@ -1,15 +1,13 @@
-<ins>**AppVolumeToggle**</ins>
+# AppVolumeToggle
 
-A lightweight Windows utility that halves the focused application's volume with F9 and restores it on the next press.
+A lightweight Windows utility for changing the focused application's audio volume with a configurable global keyboard shortcut.
 
+- Reduce the current volume by a percentage or set a fixed level.
+- Press the shortcut again to restore the original volume.
+- Configure a keyboard-only global shortcut in the app.
+- Double-click the notification-area tray icon to reopen the window.
+- Choose whether closing the window minimizes to tray or exits; optionally remember the choice.
 
-<ins>**Build**</ins>
+Settings are stored in `%APPDATA%\\AppVolumeToggle\\settings.ini`.
 
-Requires Rust. On Windows, run:
-cargo build --release
-The executable is created at target\release\app-volume-toggle.exe.
-
-
-<ins>**Usage**</ins>
-
-Run the executable and press F9 to toggle the focused application's audio volume between its current level and half that level.
+Build with Rust and the Windows MSVC build tools using `cargo build --release`.
