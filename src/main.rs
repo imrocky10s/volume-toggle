@@ -1,12 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use std::{collections::HashMap, fs, path::PathBuf, ptr, sync::mpsc::{self, Receiver, Sender}, thread, time::Duration};
+use std::{collections::HashMap, fs, path::PathBuf, ptr, sync::{mpsc::{self, Receiver, Sender}, atomic::{AtomicBool, AtomicU32, Ordering}}, thread, time::Duration};
 use eframe::egui;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows::{core::{Interface, Result}, Win32::{
- Foundation::{HWND, WPARAM},
+ Foundation::{HWND, WPARAM, LPARAM, LRESULT, HINSTANCE},
  Media::Audio::{eMultimedia,eRender,IAudioSessionControl,IAudioSessionControl2,IAudioSessionManager2,IMMDeviceEnumerator,ISimpleAudioVolume,MMDeviceEnumerator},
  System::Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_ALL,COINIT_APARTMENTTHREADED},
- UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,RegisterHotKey,UnregisterHotKey,MOD_ALT,MOD_CONTROL,MOD_NOREPEAT,MOD_SHIFT,MOD_WIN,VK_CAPITAL,VK_F9,HOT_KEY_MODIFIERS},WindowsAndMessaging::{DispatchMessageW,GetForegroundWindow,GetWindowTextW,GetWindowThreadProcessId,PeekMessageW,TranslateMessage,MSG,PM_REMOVE,WM_HOTKEY}},
+ UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,KBDLLHOOKSTRUCT,MOD_ALT,MOD_CONTROL,MOD_SHIFT,MOD_WIN,VK_CAPITAL,VK_F9,VK_CONTROL,VK_MENU,VK_SHIFT,VK_LWIN,VK_RWIN},WindowsAndMessaging::{CallNextHookEx,DispatchMessageW,GetForegroundWindow,GetWindowTextW,GetWindowThreadProcessId,PeekMessageW,TranslateMessage,SetWindowsHookExW,UnhookWindowsHookEx,MSG,PM_REMOVE,WH_KEYBOARD_LL,WM_KEYDOWN,WM_KEYUP,WM_SYSKEYDOWN,WM_SYSKEYUP}},
 }};
 const HOTKEY_ID:i32=1; const MOD_ALT_FLAG:u32=MOD_ALT.0 as u32; const MOD_CONTROL_FLAG:u32=MOD_CONTROL.0 as u32; const MOD_SHIFT_FLAG:u32=MOD_SHIFT.0 as u32; const MOD_WIN_FLAG:u32=MOD_WIN.0 as u32; const MOD_MASK:u32=MOD_ALT_FLAG|MOD_CONTROL_FLAG|MOD_SHIFT_FLAG|MOD_WIN_FLAG;
 type Saved=HashMap<u32,Vec<(ISimpleAudioVolume,f32)>>;
@@ -21,7 +21,41 @@ fn save(s:&Settings){let p=path();if let Some(d)=p.parent(){let _=fs::create_dir
 struct Target{pid:u32,title:String}
 fn foreground()->Target{unsafe{let h:HWND=GetForegroundWindow();if h.0.is_null(){return Target{pid:0,title:String::new()}}let mut pid=0;GetWindowThreadProcessId(h,Some(&mut pid));let mut b=[0u16;512];let n=GetWindowTextW(h,&mut b);Target{pid,title:if n>0{String::from_utf16_lossy(&b[..n as usize])}else{String::new()}}}}
 enum Cmd{Set(Hotkey),Stop}
-fn hotkeys(tx:Sender<Target>,rx:Receiver<Cmd>,mut h:Hotkey){unsafe{let mut ok=RegisterHotKey(None,HOTKEY_ID,HOT_KEY_MODIFIERS(h.mods|MOD_NOREPEAT.0 as u32),h.vk).is_ok();let mut m=MSG::default();loop{while let Ok(c)=rx.try_recv(){match c{Cmd::Stop=>{if ok{let _=UnregisterHotKey(None,HOTKEY_ID);}return},Cmd::Set(n)=>{if ok{let _=UnregisterHotKey(None,HOTKEY_ID);}h=n;ok=RegisterHotKey(None,HOTKEY_ID,HOT_KEY_MODIFIERS(h.mods|MOD_NOREPEAT.0 as u32),h.vk).is_ok();}}}while PeekMessageW(&mut m,None,0,0,PM_REMOVE).as_bool(){if m.message==WM_HOTKEY&&m.wParam==WPARAM(HOTKEY_ID as usize){let _=tx.send(foreground());}let _=TranslateMessage(&m);let _=DispatchMessageW(&m);}thread::sleep(Duration::from_millis(12));}}}
+static HOTKEY_VK:AtomicU32=AtomicU32::new(0x78);
+static HOTKEY_MODS:AtomicU32=AtomicU32::new(0);
+static HOTKEY_DOWN:AtomicBool=AtomicBool::new(false);
+static mut HOTKEY_SENDER:Option<Sender<Target>>=None;
+unsafe extern "system" fn keyboard_proc(code:i32,wparam:WPARAM,lparam:LPARAM)->LRESULT{
+ if code>=0{
+  let k=*(lparam.0 as *const KBDLLHOOKSTRUCT);
+  let vk=k.vkCode;
+  if wparam.0==WM_KEYUP as usize||wparam.0==WM_SYSKEYUP as usize{
+   if vk==HOTKEY_VK.load(Ordering::Relaxed){HOTKEY_DOWN.store(false,Ordering::Relaxed);}
+  }else if wparam.0==WM_KEYDOWN as usize||wparam.0==WM_SYSKEYDOWN as usize{
+   let mut mods=0u32;
+   if GetAsyncKeyState(VK_CONTROL.0 as i32)<0{mods|=MOD_CONTROL_FLAG}
+   if GetAsyncKeyState(VK_MENU.0 as i32)<0{mods|=MOD_ALT_FLAG}
+   if GetAsyncKeyState(VK_SHIFT.0 as i32)<0{mods|=MOD_SHIFT_FLAG}
+   if GetAsyncKeyState(VK_LWIN.0 as i32)<0||GetAsyncKeyState(VK_RWIN.0 as i32)<0{mods|=MOD_WIN_FLAG}
+   if vk==HOTKEY_VK.load(Ordering::Relaxed)&&mods==HOTKEY_MODS.load(Ordering::Relaxed)&&!HOTKEY_DOWN.swap(true,Ordering::Relaxed){
+    if let Some(tx)=&HOTKEY_SENDER{let _=tx.send(foreground());}
+   }
+  }
+ }
+ CallNextHookEx(None,code,wparam,lparam)
+}
+fn hotkeys(tx:Sender<Target>,rx:Receiver<Cmd>,h:Hotkey){
+ HOTKEY_VK.store(h.vk,Ordering::Relaxed);HOTKEY_MODS.store(h.mods,Ordering::Relaxed);
+ unsafe{HOTKEY_SENDER=Some(tx);}
+ let hook=unsafe{SetWindowsHookExW(WH_KEYBOARD_LL,Some(keyboard_proc),HINSTANCE::default(),0)};
+ let Ok(hook)=hook else{return};
+ let mut m=MSG::default();
+ loop{
+  while let Ok(c)=rx.try_recv(){match c{Cmd::Stop=>{unsafe{let _=UnhookWindowsHookEx(hook);HOTKEY_SENDER=None;}return},Cmd::Set(n)=>{HOTKEY_VK.store(n.vk,Ordering::Relaxed);HOTKEY_MODS.store(n.mods,Ordering::Relaxed);HOTKEY_DOWN.store(false,Ordering::Relaxed);}}}
+  unsafe{while PeekMessageW(&mut m,None,0,0,PM_REMOVE).as_bool(){let _=TranslateMessage(&m);let _=DispatchMessageW(&m);}}
+  thread::sleep(Duration::from_millis(8));
+ }
+}
 fn sessions(pid:u32)->Result<Vec<(ISimpleAudioVolume,f32)>>{unsafe{let e:IMMDeviceEnumerator=CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL)?;let d=e.GetDefaultAudioEndpoint(eRender,eMultimedia)?;let m:IAudioSessionManager2=d.Activate(CLSCTX_ALL,None)?;let list=m.GetSessionEnumerator()?;let mut out=Vec::new();for i in 0..list.GetCount()?{let c:IAudioSessionControl=match list.GetSession(i){Ok(v)=>v,Err(_)=>continue};let c2:IAudioSessionControl2=match c.cast(){Ok(v)=>v,Err(_)=>continue};if c2.GetProcessId().ok()!=Some(pid){continue}let v:ISimpleAudioVolume=match c.cast(){Ok(v)=>v,Err(_)=>continue};if let Ok(x)=v.GetMasterVolume(){out.push((v,x.clamp(0.0,1.0)))}}Ok(out)}}
 struct App{rx:Receiver<Target>,cmd:Sender<Cmd>,saved:Saved,settings:Settings,mode:Mode,reduce:u32,target:u32,app:String,status:String,capture:bool,dialog:bool,remember:bool,hide:bool,exit:bool,allow_close:bool,tray_rx:Receiver<()>,caps_was_down:bool,_tray:TrayIcon}
 impl App{fn toggle(&mut self,t:Target){if t.pid==0{self.status="Could not identify focused app.".into();return}self.app=if t.title.is_empty(){format!("Process {}",t.pid)}else{t.title};if let Some(v)=self.saved.remove(&t.pid){for(x,o)in v{unsafe{let _=x.SetMasterVolume(o,ptr::null());}}self.status="Original volume restored.".into();return}match sessions(t.pid){Ok(v)if v.is_empty()=>self.status="No active audio session found.".into(),Ok(v)=>{let mut old=Vec::new();for(x,o)in v{let n=match self.mode{Mode::Reduce=>((o*100.0*(100-self.reduce)as f32/100.0).floor())/100.0,Mode::Set=>self.target as f32/100.0};if unsafe{x.SetMasterVolume(n.clamp(0.0,1.0),ptr::null()).is_ok()}{old.push((x,o))}}if !old.is_empty(){self.saved.insert(t.pid,old);}self.status="Volume adjusted. Press the shortcut again to restore.".into()},Err(e)=>self.status=format!("Audio error: {e}")}}
