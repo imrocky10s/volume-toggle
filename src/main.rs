@@ -6,7 +6,7 @@ use windows::{core::{Interface, Result}, Win32::{
  Foundation::{HWND, WPARAM, LPARAM, LRESULT, HINSTANCE},
  Media::Audio::{eMultimedia,eRender,IAudioSessionControl,IAudioSessionControl2,IAudioSessionManager2,IMMDeviceEnumerator,ISimpleAudioVolume,MMDeviceEnumerator},
  System::Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_ALL,COINIT_APARTMENTTHREADED},
- UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,KBDLLHOOKSTRUCT,MOD_ALT,MOD_CONTROL,MOD_SHIFT,MOD_WIN,VK_CAPITAL,VK_F9,VK_CONTROL,VK_MENU,VK_SHIFT,VK_LWIN,VK_RWIN},WindowsAndMessaging::{CallNextHookEx,DispatchMessageW,GetForegroundWindow,GetWindowTextW,GetWindowThreadProcessId,PeekMessageW,TranslateMessage,SetWindowsHookExW,UnhookWindowsHookEx,MSG,PM_REMOVE,WH_KEYBOARD_LL,WM_KEYDOWN,WM_KEYUP,WM_SYSKEYDOWN,WM_SYSKEYUP}},
+ UI::{Input::KeyboardAndMouse::{GetAsyncKeyState,MOD_ALT,MOD_CONTROL,MOD_SHIFT,MOD_WIN,VK_CAPITAL,VK_F9,VK_CONTROL,VK_MENU,VK_SHIFT,VK_LWIN,VK_RWIN},WindowsAndMessaging::{KBDLLHOOKSTRUCT,CallNextHookEx,DispatchMessageW,GetForegroundWindow,GetWindowTextW,GetWindowThreadProcessId,PeekMessageW,TranslateMessage,SetWindowsHookExW,UnhookWindowsHookEx,MSG,PM_REMOVE,WH_KEYBOARD_LL,WM_KEYDOWN,WM_KEYUP,WM_SYSKEYDOWN,WM_SYSKEYUP}},
 }};
 const HOTKEY_ID:i32=1; const MOD_ALT_FLAG:u32=MOD_ALT.0 as u32; const MOD_CONTROL_FLAG:u32=MOD_CONTROL.0 as u32; const MOD_SHIFT_FLAG:u32=MOD_SHIFT.0 as u32; const MOD_WIN_FLAG:u32=MOD_WIN.0 as u32; const MOD_MASK:u32=MOD_ALT_FLAG|MOD_CONTROL_FLAG|MOD_SHIFT_FLAG|MOD_WIN_FLAG;
 type Saved=HashMap<u32,Vec<(ISimpleAudioVolume,f32)>>;
