@@ -1,303 +1,34 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
-use std::{
-    collections::HashMap,
-    ptr,
-    sync::mpsc::{self, Receiver, Sender},
-    thread,
-};
-
+use std::{collections::HashMap, fs, path::PathBuf, ptr, sync::mpsc::{self, Receiver, Sender}, thread, time::Duration};
 use eframe::egui;
-use windows::{
-    core::{Interface, Result},
-    Win32::{
-        Foundation::{HWND, WPARAM},
-        Media::Audio::{
-            eMultimedia, eRender, IAudioSessionControl, IAudioSessionControl2,
-            IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
-            MMDeviceEnumerator,
-        },
-        System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
-            COINIT_APARTMENTTHREADED,
-        },
-        UI::{
-            Input::KeyboardAndMouse::{RegisterHotKey, MOD_NOREPEAT, VK_F9},
-            WindowsAndMessaging::{
-                DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowTextW,
-                GetWindowThreadProcessId, TranslateMessage, MSG, WM_HOTKEY,
-            },
-        },
-    },
-};
-
-const HOTKEY_ID: i32 = 1;
-
-type SavedSessions = HashMap<u32, Vec<(ISimpleAudioVolume, f32)>>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum VolumeMode {
-    ReduceBy,
-    SetTo,
-}
-
-struct HotkeyEvent {
-    pid: u32,
-    title: String,
-}
-
-fn foreground_target() -> HotkeyEvent {
-    unsafe {
-        let hwnd: HWND = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return HotkeyEvent { pid: 0, title: String::new() };
-        }
-
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-
-        let mut title_buffer = [0u16; 512];
-        let length = GetWindowTextW(hwnd, &mut title_buffer);
-        let title = if length > 0 {
-            String::from_utf16_lossy(&title_buffer[..length as usize])
-        } else {
-            String::new()
-        };
-
-        HotkeyEvent { pid, title }
-    }
-}
-
-fn hotkey_thread(sender: Sender<HotkeyEvent>) {
-    unsafe {
-        if RegisterHotKey(None, HOTKEY_ID, MOD_NOREPEAT, VK_F9.0 as u32).is_err() {
-            return;
-        }
-
-        let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            if message.message == WM_HOTKEY && message.wParam == WPARAM(HOTKEY_ID as usize) {
-                if sender.send(foreground_target()).is_err() {
-                    break;
-                }
-            }
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-}
-
-fn sessions_for_process(pid: u32) -> Result<Vec<(ISimpleAudioVolume, f32)>> {
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
-        let session_list = manager.GetSessionEnumerator()?;
-        let count = session_list.GetCount()?;
-        let mut matches = Vec::new();
-
-        for index in 0..count {
-            let control: IAudioSessionControl = match session_list.GetSession(index) {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            let control2: IAudioSessionControl2 = match control.cast() {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            let session_pid = match control2.GetProcessId() {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            if session_pid != pid {
-                continue;
-            }
-            let volume: ISimpleAudioVolume = match control.cast() {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            if let Ok(current) = volume.GetMasterVolume() {
-                matches.push((volume, current.clamp(0.0, 1.0)));
-            }
-        }
-        Ok(matches)
-    }
-}
-
-struct AppVolumeToggle {
-    receiver: Receiver<HotkeyEvent>,
-    saved: SavedSessions,
-    mode: VolumeMode,
-    reduction_percent: u32,
-    target_percent: u32,
-    focused_app: String,
-    status: String,
-}
-
-impl AppVolumeToggle {
-    fn new(receiver: Receiver<HotkeyEvent>) -> Self {
-        Self {
-            receiver,
-            saved: HashMap::new(),
-            mode: VolumeMode::ReduceBy,
-            reduction_percent: 50,
-            target_percent: 30,
-            focused_app: "Waiting for F9…".to_owned(),
-            status: "Press F9 while the target application is focused.".to_owned(),
-        }
-    }
-
-    fn handle_hotkey(&mut self, event: HotkeyEvent) {
-        if event.pid == 0 {
-            self.status = "Could not identify the focused application.".to_owned();
-            return;
-        }
-
-        self.focused_app = if event.title.trim().is_empty() {
-            format!("Process {}", event.pid)
-        } else {
-            event.title
-        };
-
-        if let Some(previous) = self.saved.remove(&event.pid) {
-            for (volume, original) in previous {
-                unsafe { let _ = volume.SetMasterVolume(original, ptr::null()); }
-            }
-            self.status = "Original volume restored.".to_owned();
-            return;
-        }
-
-        match sessions_for_process(event.pid) {
-            Ok(sessions) if sessions.is_empty() => {
-                self.status = "No active audio session found for this application.".to_owned();
-            }
-            Ok(sessions) => {
-                let mut originals = Vec::with_capacity(sessions.len());
-                let mut changed = 0usize;
-
-                for (volume, original) in sessions {
-                    let reduced = match self.mode {
-                        VolumeMode::ReduceBy => {
-                            // Floor the resulting percentage to a whole number.
-                            let current_percent = original * 100.0;
-                            let result = current_percent
-                                * (100 - self.reduction_percent) as f32 / 100.0;
-                            result.floor() / 100.0
-                        }
-                        VolumeMode::SetTo => self.target_percent as f32 / 100.0,
-                    };
-
-                    unsafe {
-                        if volume.SetMasterVolume(reduced.clamp(0.0, 1.0), ptr::null()).is_ok() {
-                            originals.push((volume, original));
-                            changed += 1;
-                        }
-                    }
-                }
-
-                if !originals.is_empty() {
-                    self.saved.insert(event.pid, originals);
-                }
-                self.status = if changed > 0 {
-                    format!("Volume adjusted for {changed} audio session(s). Press F9 again to restore.")
-                } else {
-                    "Could not change this application's volume.".to_owned()
-                };
-            }
-            Err(error) => {
-                self.status = format!("Audio error: {error}");
-            }
-        }
-    }
-}
-
-impl eframe::App for AppVolumeToggle {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Ok(event) = self.receiver.try_recv() {
-            self.handle_hotkey(event);
-        }
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("AppVolumeToggle");
-            ui.label("Toggle the focused application's audio volume.");
-            ui.add_space(12.0);
-
-            ui.group(|ui| {
-                ui.label("Last focused application");
-                ui.strong(&self.focused_app);
-                ui.add_space(4.0);
-                ui.label(&self.status);
-            });
-
-            ui.add_space(12.0);
-            ui.label("Volume adjustment");
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.mode, VolumeMode::ReduceBy, "Reduce by");
-                ui.selectable_value(&mut self.mode, VolumeMode::SetTo, "Set to");
-            });
-
-            match self.mode {
-                VolumeMode::ReduceBy => {
-                    ui.add(egui::Slider::new(&mut self.reduction_percent, 1..=100)
-                        .suffix("%")
-                        .text("Reduction"));
-                    ui.small("The resulting volume is rounded down to a whole percent.");
-                }
-                VolumeMode::SetTo => {
-                    ui.add(egui::Slider::new(&mut self.target_percent, 0..=100)
-                        .suffix("%")
-                        .text("Target volume"));
-                }
-            }
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong("Global hotkey");
-                ui.label("F9");
-            });
-            ui.small("Press F9 while an application is focused. Press it again to restore its previous volume.");
-        });
-
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-    }
-}
-
-impl Drop for AppVolumeToggle {
-    fn drop(&mut self) {
-        for (_, sessions) in self.saved.drain() {
-            for (volume, original) in sessions {
-                unsafe { let _ = volume.SetMasterVolume(original, ptr::null()); }
-            }
-        }
-    }
-}
-
-fn main() {
-    if let Err(error) = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok() } {
-        eprintln!("Could not initialize Windows audio services: {error}");
-        return;
-    }
-
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || hotkey_thread(sender));
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([390.0, 330.0])
-            .with_min_inner_size([350.0, 300.0]),
-        ..Default::default()
-    };
-
-    let result = eframe::run_native(
-        "AppVolumeToggle",
-        options,
-        Box::new(move |_creation_context| Ok(Box::new(AppVolumeToggle::new(receiver)))),
-    );
-
-    unsafe { CoUninitialize(); }
-    if let Err(error) = result {
-        eprintln!("AppVolumeToggle failed: {error}");
-    }
-}
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows::{core::{Interface, Result}, Win32::{
+ Foundation::{HWND, WPARAM},
+ Media::Audio::{eMultimedia,eRender,IAudioSessionControl,IAudioSessionControl2,IAudioSessionManager2,IMMDeviceEnumerator,ISimpleAudioVolume,MMDeviceEnumerator},
+ System::Com::{CoCreateInstance,CoInitializeEx,CoUninitialize,CLSCTX_ALL,COINIT_APARTMENTTHREADED},
+ UI::{Input::KeyboardAndMouse::{RegisterHotKey,UnregisterHotKey,MOD_ALT,MOD_CONTROL,MOD_NOREPEAT,MOD_SHIFT,MOD_WIN,VK_F9},WindowsAndMessaging::{DispatchMessageW,GetForegroundWindow,GetWindowTextW,GetWindowThreadProcessId,PeekMessageW,TranslateMessage,MSG,PM_REMOVE,WM_HOTKEY}},
+}};
+const HOTKEY_ID:i32=1; const MOD_MASK:u32=MOD_ALT|MOD_CONTROL|MOD_SHIFT|MOD_WIN;
+type Saved=HashMap<u32,Vec<(ISimpleAudioVolume,f32)>>;
+#[derive(Clone,Copy,PartialEq,Eq)] enum Mode{Reduce,Set}
+#[derive(Clone,Copy)] struct Hotkey{vk:u32,mods:u32}
+impl Hotkey{fn label(self)->String{let mut p=Vec::new();if self.mods&MOD_CONTROL!=0{p.push("Ctrl")}if self.mods&MOD_ALT!=0{p.push("Alt")}if self.mods&MOD_SHIFT!=0{p.push("Shift")}if self.mods&MOD_WIN!=0{p.push("Win")}p.push(match self.vk{0x70..=0x7b=>return format!("{}F{}",if p.is_empty(){String::new()}else{format!("{}+",p.join("+"))},self.vk-0x6f),0x41..=0x5a=>char::from_u32(self.vk).unwrap().to_string().as_str(),_=>"Key"});p.join("+")}}
+#[derive(Clone,Copy,PartialEq,Eq)] enum CloseChoice{Ask,Tray,Exit}
+struct Settings{hotkey:Hotkey,close:CloseChoice}
+fn path()->PathBuf{std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("AppVolumeToggle").join("settings.ini")}
+fn load()->Settings{let mut s=Settings{hotkey:Hotkey{vk:VK_F9.0 as u32,mods:0},close:CloseChoice::Ask};if let Ok(t)=fs::read_to_string(path()){for l in t.lines(){let mut x=l.splitn(2,'=');match(x.next(),x.next()){(Some("vk"),Some(v))=>if let Ok(n)=v.parse(){s.hotkey.vk=n},(Some("mods"),Some(v))=>if let Ok(n)=v.parse(){s.hotkey.mods=n&MOD_MASK},(Some("close"),Some("tray"))=>s.close=CloseChoice::Tray,(Some("close"),Some("exit"))=>s.close=CloseChoice::Exit,_=>{}}}}s}
+fn save(s:&Settings){let p=path();if let Some(d)=p.parent(){let _=fs::create_dir_all(d)}let c=match s.close{CloseChoice::Ask=>"ask",CloseChoice::Tray=>"tray",CloseChoice::Exit=>"exit"};let _=fs::write(p,format!("vk={}\nmods={}\nclose={}\n",s.hotkey.vk,s.hotkey.mods,c));}
+struct Target{pid:u32,title:String}
+fn foreground()->Target{unsafe{let h:HWND=GetForegroundWindow();if h.0.is_null(){return Target{pid:0,title:String::new()}}let mut pid=0;GetWindowThreadProcessId(h,Some(&mut pid));let mut b=[0u16;512];let n=GetWindowTextW(h,&mut b);Target{pid,title:if n>0{String::from_utf16_lossy(&b[..n as usize])}else{String::new()}}}}
+enum Cmd{Set(Hotkey),Stop}
+fn hotkeys(tx:Sender<Target>,rx:Receiver<Cmd>,mut h:Hotkey){unsafe{let mut ok=RegisterHotKey(None,HOTKEY_ID,h.mods|MOD_NOREPEAT,h.vk).is_ok();let mut m=MSG::default();loop{while let Ok(c)=rx.try_recv(){match c{Cmd::Stop=>{if ok{let _=UnregisterHotKey(None,HOTKEY_ID)}return},Cmd::Set(n)=>{if ok{let _=UnregisterHotKey(None,HOTKEY_ID)}h=n;ok=RegisterHotKey(None,HOTKEY_ID,h.mods|MOD_NOREPEAT,h.vk).is_ok();}}}while PeekMessageW(&mut m,None,0,0,PM_REMOVE).as_bool(){if m.message==WM_HOTKEY&&m.wParam==WPARAM(HOTKEY_ID as usize){let _=tx.send(foreground());}let _=TranslateMessage(&m);DispatchMessageW(&m)}thread::sleep(Duration::from_millis(12));}}}
+fn sessions(pid:u32)->Result<Vec<(ISimpleAudioVolume,f32)>>{unsafe{let e:IMMDeviceEnumerator=CoCreateInstance(&MMDeviceEnumerator,None,CLSCTX_ALL)?;let d=e.GetDefaultAudioEndpoint(eRender,eMultimedia)?;let m:IAudioSessionManager2=d.Activate(CLSCTX_ALL,None)?;let list=m.GetSessionEnumerator()?;let mut out=Vec::new();for i in 0..list.GetCount()?{let c:IAudioSessionControl=match list.GetSession(i){Ok(v)=>v,Err(_)=>continue};let c2:IAudioSessionControl2=match c.cast(){Ok(v)=>v,Err(_)=>continue};if c2.GetProcessId().ok()!=Some(pid){continue}let v:ISimpleAudioVolume=match c.cast(){Ok(v)=>v,Err(_)=>continue};if let Ok(x)=v.GetMasterVolume(){out.push((v,x.clamp(0.0,1.0)))}}Ok(out)}}
+struct App{rx:Receiver<Target>,cmd:Sender<Cmd>,saved:Saved,settings:Settings,mode:Mode,reduce:u32,target:u32,app:String,status:String,capture:bool,dialog:bool,remember:bool,hide:bool,exit:bool,_tray:TrayIcon}
+impl App{fn toggle(&mut self,t:Target){if t.pid==0{self.status="Could not identify focused app.".into();return}self.app=if t.title.is_empty(){format!("Process {}",t.pid)}else{t.title};if let Some(v)=self.saved.remove(&t.pid){for(x,o)in v{unsafe{let _=x.SetMasterVolume(o,ptr::null());}}self.status="Original volume restored.".into();return}match sessions(t.pid){Ok(v)if v.is_empty()=>self.status="No active audio session found.".into(),Ok(v)=>{let mut old=Vec::new();for(x,o)in v{let n=match self.mode{Mode::Reduce=>((o*100.0*(100-self.reduce)as f32/100.0).floor())/100.0,Mode::Set=>self.target as f32/100.0};if unsafe{x.SetMasterVolume(n.clamp(0.0,1.0),ptr::null()).is_ok()}{old.push((x,o))}}if !old.is_empty(){self.saved.insert(t.pid,old)}self.status="Volume adjusted. Press the shortcut again to restore.".into()},Err(e)=>self.status=format!("Audio error: {e}")}}}
+fn close_choice(&mut self,c:CloseChoice){if self.remember{self.settings.close=c;save(&self.settings)}self.dialog=false;match c{CloseChoice::Tray=>self.hide=true,CloseChoice::Exit=>self.exit=true,CloseChoice::Ask=>{}}}}
+impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){while let Ok(t)=self.rx.try_recv(){self.toggle(t)}if self.capture{if let Some((key,m))=ctx.input(|i|i.events.iter().find_map(|e|if let egui::Event::Key{key,pressed:true,repeat:false,..}=e{let vk=match key{egui::Key::A=>0x41,egui::Key::B=>0x42,egui::Key::C=>0x43,egui::Key::D=>0x44,egui::Key::E=>0x45,egui::Key::F=>0x46,egui::Key::G=>0x47,egui::Key::H=>0x48,egui::Key::I=>0x49,egui::Key::J=>0x4a,egui::Key::K=>0x4b,egui::Key::L=>0x4c,egui::Key::M=>0x4d,egui::Key::N=>0x4e,egui::Key::O=>0x4f,egui::Key::P=>0x50,egui::Key::Q=>0x51,egui::Key::R=>0x52,egui::Key::S=>0x53,egui::Key::T=>0x54,egui::Key::U=>0x55,egui::Key::V=>0x56,egui::Key::W=>0x57,egui::Key::X=>0x58,egui::Key::Y=>0x59,egui::Key::Z=>0x5a,egui::Key::F1=>0x70,egui::Key::F2=>0x71,egui::Key::F3=>0x72,egui::Key::F4=>0x73,egui::Key::F5=>0x74,egui::Key::F6=>0x75,egui::Key::F7=>0x76,egui::Key::F8=>0x77,egui::Key::F9=>0x78,egui::Key::F10=>0x79,egui::Key::F11=>0x7a,egui::Key::F12=>0x7b,_=>return None};Some((vk,i.modifiers))}else{None})){let mut mods=0;if m.ctrl{mods|=MOD_CONTROL}if m.alt{mods|=MOD_ALT}if m.shift{mods|=MOD_SHIFT}if m.command{mods|=MOD_WIN}let h=Hotkey{vk:key,mods};let _=self.cmd.send(Cmd::Set(h));self.settings.hotkey=h;save(&self.settings);self.capture=false;self.status="Shortcut updated.".into();}}
+egui::CentralPanel::default().show(ctx,|ui|{ui.heading("AppVolumeToggle");ui.label("Toggle the focused application audio volume.");ui.group(|ui|{ui.label("Last focused application");ui.strong(&self.app);ui.label(&self.status);});ui.label("Volume adjustment");ui.horizontal(|ui|{ui.selectable_value(&mut self.mode,Mode::Reduce,"Reduce by");ui.selectable_value(&mut self.mode,Mode::Set,"Set to");});match self.mode{Mode::Reduce=>{ui.add(egui::Slider::new(&mut self.reduce,1..=100).suffix("%").text("Reduction"));},Mode::Set=>{ui.add(egui::Slider::new(&mut self.target,0..=100).suffix("%").text("Target volume"));}}ui.separator();ui.horizontal(|ui|{ui.label("Global shortcut");if self.capture{ui.label("Press key combination…");if ui.button("Cancel").clicked(){self.capture=false}}else if ui.button(self.settings.hotkey.label()).clicked(){self.capture=true}});ui.small("Keyboard shortcuts only. Press again to restore the previous volume.");});
+if self.dialog{egui::Window::new("Close AppVolumeToggle?").collapsible(false).resizable(false).show(ctx,|ui|{ui.label("Minimize to the system tray or exit?");ui.checkbox(&mut self.remember,"Don’t ask me again");ui.horizontal(|ui|{if ui.button("Minimize to tray").clicked(){self.close_choice(CloseChoice::Tray)}if ui.button("Exit").clicked(){self.close_choice(CloseChoice::Exit)}});});}if self.hide{self.hide=false;ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));}if self.exit{ctx.send_viewport_cmd(egui::ViewportCommand::Close);}ctx.request_repaint_after(Duration::from_millis(60));}
+fn on_close_event(&mut self)->bool{match self.settings.close{CloseChoice::Ask=>{self.dialog=true;false},CloseChoice::Tray=>{self.hide=true;false},CloseChoice::Exit=>true}}}
+impl Drop for App{fn drop(&mut self){let _=self.cmd.send(Cmd::Stop);for(_,v)in self.saved.drain(){for(x,o)in v{unsafe{let _=x.SetMasterVolume(o,ptr::null());}}}}}
+fn main(){if let Err(e)=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok()}{eprintln!("{e}");return}let s=load();let(tx,rx)=mpsc::channel();let(cmd,crx)=mpsc::channel();thread::spawn(move||hotkeys(tx,crx,s.hotkey));let icon_img=match image::load_from_memory(include_bytes!("../app.ico")){Ok(i)=>i.into_rgba8(),Err(e)=>{eprintln!("{e}");unsafe{CoUninitialize()};return}};let(w,h)=icon_img.dimensions();let icon=match Icon::from_rgba(icon_img.into_raw(),w,h){Ok(i)=>i,Err(e)=>{eprintln!("{e}");unsafe{CoUninitialize()};return}};let(tray_tx,tray_rx)=mpsc::channel();let tray=match TrayIconBuilder::new().with_tooltip("AppVolumeToggle").with_icon(icon).build(){Ok(t)=>t,Err(e)=>{eprintln!("{e}");unsafe{CoUninitialize()};return}};TrayIconEvent::set_event_handler(Some(Box::new(move|e|{if matches!(e,tray_icon::TrayIconEvent::DoubleClick{..}){let _=tray_tx.send(());}})));let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([410.0,350.0]).with_min_inner_size([360.0,300.0]),..Default::default()};let result=eframe::run_native("AppVolumeToggle",options,Box::new(move|_|Ok(Box::new(App{rx,cmd,saved:HashMap::new(),settings:s,mode:Mode::Reduce,reduce:50,target:30,app:"Waiting for shortcut…".into(),status:"Use the global shortcut while an app is focused.".into(),capture:false,dialog:false,remember:false,hide:false,exit:false,_tray:tray}))));let _=tray_rx;unsafe{CoUninitialize()}if let Err(e)=result{eprintln!("{e}")}}
