@@ -85,11 +85,11 @@ fn app_icon_image(size:u32)->image::RgbaImage{
   let body=round_rect(px,py,s*0.17,s*0.405,s*0.34,s*0.595,s*0.035);
   let horn=triangle(nx,ny,0.31,0.405,0.52,0.245,0.52,0.755)||triangle(nx,ny,0.31,0.405,0.52,0.755,0.31,0.595);
   if body||horn{color=image::Rgba([240,245,252,255]);}
-  let dx=nx-0.47;let dy=ny-0.50;let dist=(dx*dx+dy*dy).sqrt();let arc=dx>0.0&&dy.abs()<dx*.78;
+  let dx=nx-0.47;let dy=ny-0.50;let dist=(dx*dx+dy*dy).sqrt();let arc=dx>0.0&&dy.abs()<dx*0.78;
   if arc&&((dist-0.205).abs()<0.027){color=image::Rgba([114,177,255,255]);}
   if arc&&((dist-0.295).abs()<0.020){color=image::Rgba([65,143,255,255]);}
   if round_rect(px,py,s*0.515,s*0.685,s*0.89,s*0.865,s*0.09){color=image::Rgba([42,132,255,255]);}
-  let kx=nx-0.79;let ky=ny-0.775;if kx*kx+ky*ky<0.071*.071{color=image::Rgba([255,255,255,255]);}
+  let kx=nx-0.79;let ky=ny-0.775;if kx*kx+ky*ky<0.071*0.071{color=image::Rgba([255,255,255,255]);}
   img.put_pixel(x,y,color);
  }}
  img
